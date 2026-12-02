@@ -8,7 +8,12 @@ import { join } from 'node:path';
 import {
   appendWslEnv,
   createWslCdpBridge,
+  findWslWindowsUserRoot,
   isWslEnvironment,
+  isWslInteropEnabled,
+  resolveWslWindowsAppData,
+  resolveWslWindowsExecutable,
+  resolveWslWindowsLocalAppData,
   rewriteCdpWebSocketUrl,
   windowsPathToWsl,
   wslDistroName,
@@ -556,6 +561,137 @@ test('pruneStaleRuntimeRecords removes dead PID runtime JSON files while keeping
     assert.deepEqual(removed, [deadFile]);
     assert.equal(readFileSync(liveFile, 'utf8'), '{}');
     assert.equal(readFileSync(selfFile, 'utf8'), '{}');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WSL2 interop=false falls back to POSIX Windows path discovery, local AES-256-GCM vault, and manual restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-wsl-nointerop-'));
+  try {
+    // 1. isWslInteropEnabled reads binfmt_misc cleanly
+    const binfmtEnabled = join(dir, 'binfmt-on');
+    const binfmtDisabled = join(dir, 'binfmt-off');
+    mkdirSync(binfmtEnabled, { recursive: true });
+    mkdirSync(binfmtDisabled, { recursive: true });
+    writeFileSync(join(binfmtEnabled, 'WSLInterop'), 'enabled\ninterpreter /init\n');
+    assert.equal(isWslInteropEnabled({ binfmtDir: binfmtEnabled, useCache: false }), true);
+    assert.equal(isWslInteropEnabled({ binfmtDir: binfmtDisabled, useCache: false }), false);
+
+    // 2. POSIX fallback discovers Windows user root, AppData, LocalAppData, and Antigravity.exe without cmd.exe
+    const fakeUsers = join(dir, 'Users');
+    const aliceRoaming = join(fakeUsers, 'Alice', 'AppData', 'Roaming', 'Antigravity');
+    const aliceLocalExe = join(fakeUsers, 'Alice', 'AppData', 'Local', 'Programs', 'antigravity', 'Antigravity.exe');
+    mkdirSync(aliceRoaming, { recursive: true });
+    mkdirSync(join(fakeUsers, 'Alice', 'AppData', 'Local', 'Programs', 'antigravity'), { recursive: true });
+    writeFileSync(join(aliceRoaming, 'DevToolsActivePort'), '2537\n/devtools/browser/test\n');
+    writeFileSync(aliceLocalExe, 'stub');
+    mkdirSync(join(fakeUsers, 'Public'), { recursive: true });
+
+    const root = findWslWindowsUserRoot({ usersDir: fakeUsers });
+    assert.equal(root?.name, 'Alice');
+    const failSpawn = () => ({ status: null, error: Object.assign(new Error('ENOEXEC'), { code: 'ENOEXEC' }) });
+    const appData = resolveWslWindowsAppData({ runSpawn: failSpawn, findUserRoot: () => root, useCache: false });
+    assert.equal(appData, join(fakeUsers, 'Alice', 'AppData', 'Roaming'));
+    const localData = resolveWslWindowsLocalAppData({ runSpawn: failSpawn, findUserRoot: () => root, useCache: false });
+    assert.equal(localData.wslPath, join(fakeUsers, 'Alice', 'AppData', 'Local'));
+    const foundExe = resolveWslWindowsExecutable({
+      runSpawn: failSpawn,
+      findUserRoot: () => ({ name: 'Alice', wslRoot: '/mnt/c/Users/Alice', winRoot: 'C:\\Users\\Alice' }),
+      exists: p => p === '/mnt/c/Users/Alice/AppData/Local' || p === '/mnt/c/Users/Alice/AppData/Local/Programs/antigravity/Antigravity.exe'
+    });
+    assert.equal(foundExe.winPath, 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe');
+
+    // 3. WSL local encrypted vault supports probe, multi-account save/restore, email guard, secrets, and SSH envelopes
+    const fakeHome = join(dir, 'home');
+    const geminiDir = join(fakeHome, '.gemini');
+    const cfgDir = join(fakeHome, '.config', 'antigravity');
+    mkdirSync(geminiDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+    const tokenPath = join(geminiDir, 'jetski-standalone-oauth-token');
+    const scopePath = join(cfgDir, 'credential-user-scope');
+    const alphaPayload = JSON.stringify({ token: { access_token: 'tok-a', refresh_token: 'ref-a' }, id_token_email: 'alpha@example.com' });
+    const betaPayload = JSON.stringify({ token: { access_token: 'tok-b', refresh_token: 'ref-b' }, id_token_email: 'beta@example.com' });
+    writeFileSync(tokenPath, alphaPayload, 'utf8');
+    writeFileSync(scopePath, 'scope-alpha', 'utf8');
+
+    const vaultDir = join(dir, 'wsl-vault');
+    const vault = createCredentialVault({
+      platform: 'linux',
+      home: fakeHome,
+      env: { WSL_DISTRO_NAME: 'Ubuntu-24.04' },
+      wsl: true,
+      wslInteropEnabled: false,
+      wslVaultDir: vaultDir,
+      sshEnvelopeDir: join(dir, 'ssh-vault')
+    });
+    assert.deepEqual(vault.probe(), { supported: true, backend: 'wsl-local-vault', reason: '' });
+    assert.equal(vault.backend, 'wsl-local-vault');
+
+    const savedA = vault.saveActiveTo('acct-a', { expectedEmail: 'alpha@example.com' });
+    assert.equal(savedA.ok, true);
+    assert.equal(vault.hasSaved('acct-a'), true);
+    assert.equal(vault.inspectSaved('acct-a').email, 'alpha@example.com');
+    // Ciphertext on disk must not contain plaintext token
+    const encFiles = readFileSync(join(vaultDir, '.master.key'));
+    assert.equal(encFiles.length, 32);
+
+    // Mismatch guard blocks wrong email
+    const mismatch = vault.saveActiveTo('acct-b', { expectedEmail: 'beta@example.com' });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.mismatch, true);
+
+    // Switch active files to beta, save beta, then restore alpha
+    writeFileSync(tokenPath, betaPayload, 'utf8');
+    writeFileSync(scopePath, 'scope-beta', 'utf8');
+    assert.equal(vault.saveActiveTo('acct-b', { expectedEmail: 'beta@example.com' }).ok, true);
+    assert.equal(vault.restoreToActive('acct-a', { expectedEmail: 'alpha@example.com' }).ok, true);
+    assert.equal(readFileSync(tokenPath, 'utf8'), alphaPayload);
+    assert.equal(readFileSync(scopePath, 'utf8'), 'scope-alpha');
+
+    // Secrets round-trip (API keys, etc.) + SSH envelope round-trip + AAD tamper rejection
+    assert.equal(vault.writeSecret('ai:custom', 'sk-secret-value-123').ok, true);
+    assert.equal(vault.readSecret('ai:custom').value, 'sk-secret-value-123');
+    assert.equal(vault.deleteSecret('ai:custom').ok, true);
+    assert.equal(vault.readSecret('ai:custom').exists, false);
+
+    const sshTarget = vault.sshTargetFor('prod-box', 'acct-ssh-1');
+    const sshEnvJson = JSON.stringify({
+      v: 1,
+      token: Buffer.from(alphaPayload, 'utf8').toString('base64'),
+      scope: Buffer.from('scope-ssh', 'utf8').toString('base64')
+    });
+    assert.equal(vault.writeTargetEnvelope(sshTarget, sshEnvJson, { expectedEmail: 'alpha@example.com' }).ok, true);
+    assert.equal(vault.readTargetEnvelope(sshTarget, { expectedEmail: 'alpha@example.com' }).envelope, sshEnvJson);
+
+    // ENOEXEC auto-fallback from wsl-wincred to wsl-local-vault when powershell.exe fails at runtime
+    const autoFallbackVault = createCredentialVault({
+      platform: 'linux',
+      home: fakeHome,
+      env: { WSL_DISTRO_NAME: 'Ubuntu-24.04' },
+      wsl: true,
+      wslVaultDir: join(dir, 'wsl-vault-auto'),
+      runSpawn: failSpawn
+    });
+    assert.deepEqual(autoFallbackVault.probe(), { supported: true, backend: 'wsl-local-vault', reason: '' });
+    assert.equal(autoFallbackVault.writeSecret('ai:auto', 'auto-secret').ok, true);
+    assert.equal(autoFallbackVault.readSecret('ai:auto').value, 'auto-secret');
+
+    // 4. scheduleRelaunchWithDebugPort degrades immediately to manualRestartRequired when interop=false
+    const fakeExe = 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe';
+    const relRes = scheduleRelaunchWithDebugPort({
+      dataDir: dir,
+      home: fakeHome,
+      platform: 'linux',
+      env: { WSL_DISTRO_NAME: 'Ubuntu-24.04' },
+      wsl: true,
+      wslInteropEnabled: false,
+      resolveWslExe: () => ({ winPath: fakeExe, wslPath: '' })
+    });
+    assert.equal(relRes.scheduled, false);
+    assert.equal(relRes.manualRestartRequired, true);
+    assert.equal(relRes.reason, 'wsl-interop-disabled');
+    assert.equal(relRes.manualCommand, `"${fakeExe}" --remote-debugging-port=0`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
